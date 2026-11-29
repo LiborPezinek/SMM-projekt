@@ -1,16 +1,13 @@
 """Úkol 1: 1D Eulerovy rovnice, konečné objemy prvního řádu a tok HLLC3.
-
-Instalace: python -m pip install numpy matplotlib
-Spuštění všech příkladů: python euler_1d.py
-Jeden příklad: python euler_1d.py --case 0 --cells 200
 """
 
-import argparse
 import math
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import matplotlib.pyplot as plt
+
 
 
 GAMMA = 1.4
@@ -70,13 +67,16 @@ def to_primitive(W):
 
 def physical_flux(W):
     """Fyzikální tok f(W): tok hmotnosti, hybnosti a celkové energie."""
+
     _, u, p = to_primitive(W)
     momentum, energy = W[..., 1], W[..., 2]
+
     return np.stack((momentum, momentum * u + p, u * (energy + p)), axis=-1)
 
 
 def hllc3_flux(W_L, W_R):
     """Numerický tok H podle str. 2–3. Přijímá pár stavů nebo pole párů."""
+
     W_L, W_R = np.asarray(W_L), np.asarray(W_R)
     rho_L, u_L, p_L = to_primitive(W_L)
     rho_R, u_R, p_R = to_primitive(W_R)
@@ -87,6 +87,7 @@ def hllc3_flux(W_L, W_R):
 
     # q_K je doslovný předpis ze zadání pro větev p_est > p_K.
     def q(p):
+        # vektorizovaný ternární operátor
         return np.where(p_est <= p, 1, np.sqrt(1 + (GAMMA + 1) * p_est / (2 * GAMMA * p)))
 
     S_L = u_L - a_L * q(p_L)
@@ -96,25 +97,34 @@ def hllc3_flux(W_L, W_R):
     S_star = (p_R - p_L + d_L * u_L - d_R * u_R) / (d_L - d_R)
     p_LR = (p_L + p_R + d_L * (S_star - u_L) + d_R * (S_star - u_R)) / 2
     D_star = np.stack((np.zeros_like(S_star), np.ones_like(S_star), S_star), axis=-1)
-
-    # Krajní větve používají přímo fyzikální tok z příslušné strany.
     f_L, f_R = physical_flux(W_L), physical_flux(W_R)
+
+    # Případ: S_L >= 0 nebo S_R <= 0. Vektorově vyberu správný tok podle znaménka.
     H = np.where((S_L >= 0)[..., None], f_L, f_R)
-    # Prostřední větve mají stejný tvar. Počítáme je jen na vybraných stěnách.
+
+    # Případ: S_L < 0 < S_R. Vektorově vyberu správný tok podle znaménka S_star.
     middle = (S_L < 0) & (S_R > 0)
     for mask, S_K, W_K, f_K in (
-        (middle & (S_star >= 0), S_L, W_L, f_L),
-        (middle & (S_star < 0), S_R, W_R, f_R),
+        (middle & (S_star >= 0), S_L, W_L, f_L),    # Případ: S_L < 0 <= S_star
+        (middle & (S_star < 0), S_R, W_R, f_R),     # Případ: S_star < 0 <= S_R
     ):
-        speed = S_K[mask, None]
-        contact = S_star[mask, None]
-        H[mask] = (contact * (speed * W_K[mask] - f_K[mask])
-                   + speed * p_LR[mask, None] * D_star[mask]) / (speed - contact)
+        # Vymaskováním ošetřím oba případy v jednom cyklu.
+        S_K_masked = S_K[mask, None]
+        S_star_masked = S_star[mask, None]
+        W_K_masked = W_K[mask]
+        f_K_masked = f_K[mask]
+        p_LR_masked = p_LR[mask, None]
+        D_star_masked = D_star[mask]
+
+        H[mask] = (S_star_masked * (S_K_masked * W_K_masked - f_K_masked)
+                   + S_K_masked * p_LR_masked * D_star_masked) / (S_K_masked - S_star_masked)
+        
     return H
 
 
 def extrapolate_on_boundary(W):
     """Extrapolace: v pomocných buňkách zopakujeme nejbližší fyzický stav."""
+
     W[0] = W[1]
     W[-1] = W[-2]
 
@@ -148,8 +158,10 @@ def solve_first_order(case, n_cells=200):
         # min, abychom nepřekročili konečný čas.
         tau = min(C_CFL * h / lambda_max, case.final_time - time)
 
-        # H[i] patří stěně mezi W[i] a W[i+1]. Všechny toky jsou z času n.
+        # HLLC3. H[i] patří stěně mezi W[i] a W[i+1].
         H = hllc3_flux(W[:-1], W[1:])
+
+        # obecné numerické schéma v 1D: W[i]^{n+1} = W[i]^n - (tau / h) * (H[i] - H[i-1])
         W[1:-1] -= (tau / h) * (H[1:] - H[:-1])
 
         time += tau
@@ -202,6 +214,7 @@ def exact_riemann(case, x, t):
     Při t > 0 závisí řešení pouze na podobnostní proměnné ξ = (x − x₀)/t.
     Levý a pravý mezistav odděluje kontaktní vlna s rychlostí u_star.
     """
+    
     x = np.asarray(x, dtype=float)
     if t < 0:
         raise ValueError("Čas musí být nezáporný.")
@@ -244,7 +257,6 @@ def exact_riemann(case, x, t):
 
 def plot_comparison(case_number, case, x, W, output_dir):
     """Uloží tři profily v čase T: body jsou středy buněk, čára je přesné řešení."""
-    import matplotlib.pyplot as plt
 
     fine_x = np.linspace(0, case.length, max(2001, 4 * len(x)))
     exact = exact_riemann(case, fine_x, case.final_time)
@@ -265,29 +277,3 @@ def plot_comparison(case_number, case, x, W, output_dir):
     fig.savefig(path, dpi=150)
     plt.close(fig)
     return path
-
-
-def main():
-    """Bez argumentů vypočítá příklady 0 až 5 a uloží obrázky do adresáře vysledky."""
-
-    # Parsing argumentů z příkazové řádky.
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", type=int, choices=range(len(CASES)), help="číslo příkladu (výchozí: všechny)")
-    parser.add_argument("--cells", type=int, default=200, help="počet fyzických buněk (výchozí: 200)")
-    parser.add_argument("--output-dir", type=Path, default=Path("vysledky"), help="adresář pro obrázky")
-    args = parser.parse_args()
-
-    # sanity check: počet buněk musí být alespoň 2, jinak by se síť nedala vytvořit.
-    if args.cells < 2:
-        parser.error("počet buněk musí být alespoň 2")
-
-    # Proiteruji všechny případy, pokud nebyl zadán konkrétní. Vypočítám a vykreslím.
-    cases = range(len(CASES)) if args.case is None else [args.case]
-    for number in cases:
-        case = CASES[number]
-        x, W = solve_first_order(case, args.cells)
-        print(plot_comparison(number, case, x, W, args.output_dir))
-
-
-if __name__ == "__main__":
-    main()

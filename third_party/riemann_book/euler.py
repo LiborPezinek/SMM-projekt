@@ -1,0 +1,246 @@
+"""Euler solver from clawpack/riemann_book, exact_solvers/euler.py.
+
+Revision 5b171f11fd7a3e810ee7a74a4d9f2dff01d65a6e. See LICENSE-CODE.
+Numerical subset. Extract the scalar fsolve root for NumPy 2.x.
+"""
+
+import numpy as np
+from scipy.optimize import fsolve
+
+
+def pospart(x):
+    return np.maximum(1.e-15,x)
+
+
+def primitive_to_conservative(rho, u, p, gamma=1.4):
+    mom = rho*u
+    E   = p/(gamma-1.) + 0.5*rho*u**2
+    return rho, mom, E
+
+
+def conservative_to_primitive(rho, mom, E, gamma=1.4):
+    u = mom/pospart(rho)
+    p = (gamma-1.)*(E - 0.5*rho*u**2)
+    return rho, u, p
+
+
+def sound_speed(rho, p, gamma=1.4):
+    return np.sqrt(gamma*p/pospart(rho))
+
+
+def beta(gamma):
+    return (gamma+1.)/(gamma-1.)
+
+
+def integral_curve_1(p, rhostar, ustar, pstar, gamma=1.4):
+    """Velocity as a function of pressure for the 1-integral curve passing
+       through (rhostar, ustar, pstar)"""
+    c = sound_speed(rhostar, pstar, gamma)
+    return ustar + 2*c/(gamma-1.)* (1.-(pospart(p)/pstar)**((gamma-1.)/(2.*gamma)))
+
+
+def integral_curve_3(p, rhostar, ustar, pstar, gamma=1.4):
+    c = sound_speed(rhostar, pstar, gamma)
+    return ustar - 2*c/(gamma-1.)* (1.-(pospart(p)/pstar)**((gamma-1.)/(2.*gamma)))
+
+
+def hugoniot_locus_1(p, rhostar, ustar, pstar, gamma=1.4):
+    c = sound_speed(rhostar, pstar, gamma)
+    return ustar + 2*c/np.sqrt(2*gamma*(gamma-1.)) * ((1-p/pstar)/np.sqrt(1+beta(gamma)*p/pstar))
+
+
+def hugoniot_locus_3(p, rhostar, ustar, pstar, gamma=1.4):
+    c = sound_speed(rhostar, pstar, gamma)
+    return ustar - 2*c/np.sqrt(2*gamma*(gamma-1.)) * ((1-p/pstar)/np.sqrt(1+beta(gamma)*p/pstar))
+
+
+def exact_riemann_solution(q_l, q_r, gamma=1.4, phase_plane_curves=False):
+    """Return the exact solution to the Riemann problem with initial states
+       q_l, q_r.  The solution is given in terms of a list of states, a list of
+       speeds (each of which may be a pair in case of a rarefaction fan), and a
+       function reval(xi) that gives the solution at a point xi=x/t.
+
+       The input and output vectors are the conserved quantities.
+
+       If phase_plane_curves==True, then the appropriate Hugoniot Locus and/or
+       integral curve is returned for the 1- and 3-waves.
+    """
+    rho_l, u_l, p_l = conservative_to_primitive(*q_l)
+    rho_r, u_r, p_r = conservative_to_primitive(*q_r)
+
+    # Compute left and right state sound speeds
+    c_l = sound_speed(rho_l, p_l, gamma)
+    c_r = sound_speed(rho_r, p_r, gamma)
+
+    ws = np.zeros(5)
+    wave_types = ['', 'contact', '']
+
+    if rho_l == 0:
+        # 3-rarefaction connecting right state to vacuum
+        p = 0.
+        rho_l_star = 0.
+        rho_r_star = 0.
+        u_vacuum_r = integral_curve_3(0., rho_r, u_r, p_r, gamma)
+        u = u_vacuum_r
+        ws[0] = 0.
+        ws[1] = 0.
+        ws[2] = 0.
+        ws[3] = u_vacuum_r
+        ws[4] = u_r + c_r
+        wave_types = ['contact', 'contact', 'raref']
+
+    elif rho_r == 0:
+        # 1-rarefaction connecting left state to vacuum
+        p = 0
+        rho_l_star = 0.
+        rho_r_star = 0.
+        u_vacuum_l = integral_curve_1(0., rho_l, u_l, p_l, gamma)
+        u = u_vacuum_l
+        ws[0] = u_l - c_l
+        ws[1] = u_vacuum_l
+        ws[2] = 0.
+        ws[3] = 0.
+        ws[4] = 0.
+        wave_types = ['raref', 'contact', 'contact']
+
+    elif u_l - u_r + 2*(c_l+c_r)/(gamma-1.) < 0:
+        # Middle states are vacuum
+        p = 0.
+        rho_l_star = 0.
+        rho_r_star = 0.
+        u_vacuum_l = integral_curve_1(0., rho_l, u_l, p_l, gamma)
+        u_vacuum_r = integral_curve_3(0., rho_r, u_r, p_r, gamma)
+        u = 0.5*(u_vacuum_l + u_vacuum_r)
+        ws[0] = u_l - c_l
+        ws[1] = u_vacuum_l
+        ws[2] = u
+        ws[3] = u_vacuum_r
+        ws[4] = u_r + c_r
+        wave_types = ['raref', 'contact', 'raref']
+
+    else:
+        # Check whether the 1-wave is a shock or rarefaction
+        def phi_l(p):
+            if p >= p_l: return hugoniot_locus_1(p, rho_l, u_l, p_l, gamma)
+            else: return integral_curve_1(p, rho_l, u_l, p_l, gamma)
+
+        # Check whether the 1-wave is a shock or rarefaction
+        def phi_r(p):
+            if p >= p_r: return hugoniot_locus_3(p, rho_r, u_r, p_r, gamma)
+            else: return integral_curve_3(p, rho_r, u_r, p_r, gamma)
+
+        phi = lambda p: phi_l(p)-phi_r(p)
+
+        exp = (1.-gamma)/(2.*gamma)
+        guess = ((c_l + c_r - (gamma-1.)*(u_r-u_l)/2.)/(c_l*p_l**exp+c_r*p_r**exp))**(-1./exp)
+        # Compute middle state p, u by finding curve intersection
+        p, info, ier, msg = fsolve(phi, guess, full_output=True, xtol=1.e-14)
+        # For strong rarefactions, sometimes fsolve needs help
+        if ier != 1:
+            p, info, ier, msg = fsolve(phi, guess, full_output=True, factor=0.1, xtol=1.e-10)
+            # This should not happen:
+            if ier != 1:
+                print('Warning: fsolve did not converge.')
+                print(msg)
+
+        p = p.item()
+        u = phi_l(p)
+
+        ws[2] = u
+
+        # Find shock and rarefaction speeds
+        if p > p_l:
+            wave_types[0] = 'shock'
+            rho_l_star = rho_l*(1+beta(gamma)*p/p_l)/(p/p_l+beta(gamma))
+            ws[0] = (rho_l*u_l - rho_l_star*u)/(rho_l - rho_l_star)
+            ws[1] = ws[0]
+        else:
+            wave_types[0] = 'raref'
+            rho_l_star = (p/p_l)**(1./gamma) * rho_l
+            c_l_star = sound_speed(rho_l_star, p, gamma)
+            ws[0] = u_l - c_l
+            ws[1] = u - c_l_star
+
+        if p > p_r:
+            wave_types[2] = 'shock'
+            rho_r_star = rho_r*(1+beta(gamma)*p/p_r)/(p/p_r+beta(gamma))
+            ws[4] = (rho_r*u_r - rho_r_star*u)/(rho_r - rho_r_star)
+            ws[3] = ws[4]
+        else:
+            wave_types[2] = 'raref'
+            rho_r_star = (p/p_r)**(1./gamma) * rho_r
+            c_r_star = sound_speed(rho_r_star, p, gamma)
+            ws[3] = u + c_r_star
+            ws[4] = u_r + c_r
+
+    # Find solution inside rarefaction fans (in primitive variables)
+    def raref1(xi):
+        u1 = ((gamma-1.)*u_l + 2*(c_l + xi))/(gamma+1.)
+        rho1 = (rho_l**gamma*(u1-xi)**2/pospart(gamma*p_l))**(1./(gamma-1.))
+        p1 = p_l*(rho1/pospart(rho_l))**gamma
+        return rho1, u1, p1
+
+    def raref3(xi):
+        u3 = ((gamma-1.)*u_r - 2*(c_r - xi))/(gamma+1.)
+        rho3 = (rho_r**gamma*(xi-u3)**2/pospart(gamma*p_r))**(1./(gamma-1.))
+        p3 = p_r*(rho3/pospart(rho_r))**gamma
+        return rho3, u3, p3
+
+    q_l_star = np.squeeze(np.array(primitive_to_conservative(rho_l_star,u,p)))
+    q_r_star = np.squeeze(np.array(primitive_to_conservative(rho_r_star,u,p)))
+
+    states = np.column_stack([q_l,q_l_star,q_r_star,q_r])
+    speeds = [[], ws[2], []]
+    if wave_types[0] in ['shock','contact']:
+        speeds[0] = ws[0]
+    else:
+        speeds[0] = (ws[0],ws[1])
+    if wave_types[2] in ['shock','contact']:
+        speeds[2] = ws[3]
+    else:
+        speeds[2] = (ws[3],ws[4])
+
+    def reval(xi):
+        r"""Returns the Riemann solution in primitive variables for any
+            value of xi = x/t.
+        """
+        rar1 = raref1(xi)
+        rar3 = raref3(xi)
+        rho_out =  (xi<=ws[0]                  )*rho_l      \
+                 + (xi>ws[0])*(xi<=ws[1])*rar1[0]    \
+                 + (xi>ws[1])*(xi<=ws[2]   )*rho_l_star \
+                 + (xi>ws[2])   *(xi<=ws[3])*rho_r_star \
+                 + (xi>ws[3])*(xi<=ws[4])*rar3[0]    \
+                 + (xi>ws[4]                   )*rho_r
+
+        u_out   =  (xi<=ws[0]                  )*u_l     \
+                 + (xi>ws[0])*(xi<=ws[1])*rar1[1] \
+                 + (xi>ws[1])*(xi<=ws[2]   )*u       \
+                 + (xi>ws[2]   )*(xi<=ws[3])*u       \
+                 + (xi>ws[3])*(xi<=ws[4])*rar3[1] \
+                 + (xi>ws[4]                   )*u_r
+
+        p_out   =  (xi<=ws[0]                  )*p_l     \
+                 + (xi>ws[0])*(xi<=ws[1])*rar1[2] \
+                 + (xi>ws[1])*(xi<=ws[2]   )*p       \
+                 + (xi>ws[2]   )*(xi<=ws[3])*p       \
+                 + (xi>ws[3])*(xi<=ws[4])*rar3[2] \
+                 + (xi>ws[4]                   )*p_r
+        return primitive_to_conservative(rho_out,u_out,p_out)
+
+    if phase_plane_curves:
+        if wave_types[0] == 'raref':
+            phi1 = lambda p: integral_curve_1(p, rho_l, u_l, p_l, gamma)
+        elif wave_types[0] == 'shock':
+            phi1 = lambda p: hugoniot_locus_1(p, rho_l, u_l, p_l, gamma)
+        else:
+            phi1 = lambda p: p
+        if wave_types[2] == 'raref':
+            phi3 = lambda p: integral_curve_3(p, rho_r, u_r, p_r, gamma)
+        elif wave_types[2] == 'shock':
+            phi3 = lambda p: hugoniot_locus_3(p, rho_r, u_r, p_r, gamma)
+        else:
+            phi3 = lambda p: p
+        return states, speeds, reval, wave_types, (p, phi1, phi3)
+    else:
+        return states, speeds, reval, wave_types

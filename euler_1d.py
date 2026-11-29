@@ -1,12 +1,13 @@
 """Úkol 1: 1D Eulerovy rovnice, konečné objemy prvního řádu a tok HLLC3.
 """
 
-import math
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
+
+from third_party.riemann_book.euler import exact_riemann_solution
 
 
 
@@ -139,7 +140,6 @@ def   initialize_net_and_W(case, n_cells):
     W = np.empty((n_cells + 2, 3))
     W[1:-1] = np.where((x < case.x0)[:, None],
                        to_conservative(*case.left), to_conservative(*case.right))
-    extrapolate_on_boundary(W)
 
     return x, h, W
 
@@ -171,95 +171,41 @@ def solve_first_order(case, n_cells=200):
     return x, W[1:-1]
 
 
-def _wave_curve(p, state):
-    """Hodnota tlakové funkce jedné vlny v rovnici pro společný tlak."""
-    rho, _, p0 = state
-    if p > p0:  # Rázová vlna: skokové podmínky pro ideální plyn.
-        A = 2 / ((GAMMA + 1) * rho)
-        B = (GAMMA - 1) / (GAMMA + 1) * p0
-        return (p - p0) * math.sqrt(A / (p + B))
-    # Expanzní vlna: změna rychlosti podél izentropy.
-    a0 = math.sqrt(GAMMA * p0 / rho)
-    exponent = (GAMMA - 1) / (2 * GAMMA)
-    return 2 * a0 / (GAMMA - 1) * ((p / p0) ** exponent - 1)
+def exact_riemann(case, x, t_final):
+    """Vyhodnotí přesné řešení Clawpacku v bodech x. Výstup má složky (ρ, u, p) - primitivní stavy."""
 
-
-def _exact_star_state(left, right):
-    """Najde tlak a rychlost společné oběma stranám kontaktní vlny."""
-    def residual(p):
-        return _wave_curve(p, left) + _wave_curve(p, right) + right[1] - left[1]
-
-    # Funkce je rostoucí. Najdeme interval s kořenem, potom ho půlíme.
-    low, high = 0.0, max(left[2], right[2])
-    if residual(low) >= 0:
-        raise ValueError("Počáteční rychlosti vedou ke vzniku vakua.")
-    while residual(high) < 0:
-        high *= 2
-    while True:
-        p = (low + high) / 2
-        value = residual(p)
-        if high - low <= 1e-12 * p or value == 0:
-            break
-        if value > 0:
-            high = p
-        else:
-            low = p
-    u = 0.5 * (left[1] + right[1] + _wave_curve(p, right) - _wave_curve(p, left))
-    return p, u
-
-
-def exact_riemann(case, x, t):
-    """Přesné řešení bez vakua v bodech x. Poslední osa má složky (ρ, u, p).
-
-    Při t > 0 závisí řešení pouze na podobnostní proměnné ξ = (x − x₀)/t.
-    Levý a pravý mezistav odděluje kontaktní vlna s rychlostí u_star.
-    """
-    
     x = np.asarray(x, dtype=float)
-    if t < 0:
+    if t_final < 0:
         raise ValueError("Čas musí být nezáporný.")
-    if t == 0:
-        return np.where((x < case.x0)[..., None], case.left, case.right)
-    p_star, u_star = _exact_star_state(case.left, case.right)
-    xi = (x.ravel() - case.x0) / t
-    result = np.empty((xi.size, 3))
 
-    # Směr −1 míří z kontaktu doleva, +1 doprava. V souřadnici směr * ξ
-    # tak na obou stranách leží původní stav za vnějším okrajem vlny.
-    for direction, state in [(-1, case.left), (1, case.right)]:
-        rho, u, p = state
-        side = xi < u_star if direction == -1 else xi >= u_star
-        outward = direction * xi
-        a = math.sqrt(GAMMA * p / rho)
-        ratio = p_star / p
-        result[side] = state
-        if p_star > p:
-            beta = (GAMMA - 1) / (GAMMA + 1)
-            rho_star = rho * (ratio + beta) / (1 + beta * ratio)
-            # Přesná rychlost rázu ze skokových podmínek.
-            shock = direction * u + a * math.sqrt(
-                ((GAMMA + 1) * ratio + GAMMA - 1) / (2 * GAMMA)
-            )
-            result[side & (outward < shock)] = (rho_star, u_star, p_star)
-        else:
-            rho_star = rho * ratio ** (1 / GAMMA)
-            a_star = math.sqrt(GAMMA * p_star / rho_star)
-            head = direction * u + a
-            tail = direction * u_star + a_star
-            result[side & (outward <= tail)] = (rho_star, u_star, p_star)
-            fan = side & (outward > tail) & (outward < head)
-            # Uvnitř vějíře kombinujeme Riemannův invariant s ξ = u ± a.
-            a_fan = (2 * a + (GAMMA - 1) * (outward[fan] - direction * u)) / (GAMMA + 1)
-            result[fan, 0] = rho * (a_fan / a) ** (2 / (GAMMA - 1))
-            result[fan, 1] = xi[fan] - direction * a_fan
-            result[fan, 2] = p * (a_fan / a) ** (2 * GAMMA / (GAMMA - 1))
-    return result.reshape(x.shape + (3,))
+    # Pokud je čas nulový, vrátím počáteční podmínky.
+    if t_final == 0:
+        return np.where((x < case.x0)[..., None], case.left, case.right)
+
+    # Knihovna přijímá konzervativní stavy a vrací funkci podobnostní souřadnice ξ.
+    left = to_conservative(*case.left)
+    right = to_conservative(*case.right)
+    _, speeds, evaluate, _ = exact_riemann_solution(left, right, gamma=GAMMA)   # Vrátí rychlosti a funkci pro vyhodnocení v bodě ξ = x/t.
+    xi = (x - case.x0) / t_final
+
+    # V bodě kontaktní nespojitosti bereme pravou limitu, stejně jako při t = 0.
+    contact = speeds[1]
+    xi = np.where(xi == contact, np.nextafter(contact, np.inf), xi)
+
+    # Vyhodnotím přesné řešení v každém bodě xi. Funkce evaluate vrací konzervativní stavy.
+    W = np.stack(evaluate(xi), axis=-1)
+
+    return np.stack(to_primitive(W), axis=-1)
+
 
 def plot_comparison(case_number, case, x, W, output_dir):
     """Uloží tři profily v čase T: body jsou středy buněk, čára je přesné řešení."""
 
+    # spočítám přesné řešení v jemnější síti, abych měl hladkou čáru.
     fine_x = np.linspace(0, case.length, max(2001, 4 * len(x)))
     exact = exact_riemann(case, fine_x, case.final_time)
+
+    # vykreslení: tři podgrafy (rho, u, p), sdílená osa x, popisky, legenda, mřížka.
     fig, axes = plt.subplots(3, 1, sharex=True, figsize=(8, 8), layout="constrained")
     fig.suptitle(f"Příklad {case_number}   ·   t = {case.final_time:g}   ·   N = {len(x)}")
     labels = ("Hustota ρ", "Rychlost u", "Tlak p")
@@ -271,9 +217,12 @@ def plot_comparison(case_number, case, x, W, output_dir):
         ax.grid(alpha=0.22)
     axes[0].legend()
     axes[-1].set(xlabel="Poloha x", xlim=(0, case.length))
+
+    # Uložení obrázku do "vysledky".
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / f"priklad_{case_number}.png"
     fig.savefig(path, dpi=150)
     plt.close(fig)
+
     return path

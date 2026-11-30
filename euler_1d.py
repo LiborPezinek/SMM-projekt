@@ -1,82 +1,17 @@
 """Úkol 1: 1D Eulerovy rovnice, konečné objemy prvního řádu a tok HLLC3.
 """
 
-from dataclasses import dataclass
-from pathlib import Path
-
 import numpy as np
-import matplotlib.pyplot as plt
 
-from third_party.riemann_book.euler import exact_riemann_solution
-
-
-
-GAMMA = 1.4
-C_CFL = 0.9
-
-
-@dataclass(frozen=True)
-class RiemannCase:
-    """Počáteční skok v x0. Obě strany mají pořadí (hustota, rychlost, tlak)."""
-
-    final_time: float
-    x0: float
-    left: tuple
-    right: tuple
-    length: float = 1.0
-
-
-# Čísla případů a primitivní veličiny podle tabulky na straně 3 zadání.
-CASES = (
-    RiemannCase(0.2, 0.5, (1, 0, 1), (0.125, 0, 0.1)),
-    RiemannCase(0.2, 0.3, (1, 0.75, 1), (0.125, 0, 0.1)),
-    RiemannCase(0.15, 0.5, (1, -2, 0.4), (1, 2, 0.4)),
-    RiemannCase(0.012, 0.5, (1, 0, 1000), (1, 0, 0.01)),
-    RiemannCase(0.035, 0.4, (5.99924, 19.5975, 460.894), (5.99942, -6.19633, 46.0950)),
-    RiemannCase(0.012, 0.8, (1, -19.59754, 1000), (1, -19.59745, 0.01)),
+from common import (
+    CASES, C_CFL, GAMMA, RiemannCase, exact_riemann, extrapolate_on_boundary,
+    initialize_net_and_W, physical_flux, plot_comparison, time_step,
+    to_conservative, to_primitive,
 )
 
 
-def to_conservative(rho, u, p):
-    """Z primitivních veličin sestaví stav W = (ρ, ρu, E) na poslední ose."""
-
-    rho, u, p = np.broadcast_arrays(rho, u, p)
-    energy = p / (GAMMA - 1) + 0.5 * rho * u**2
-    
-    return np.stack((rho, rho * u, energy), axis=-1)
-
-
-def to_primitive(W):
-    """Vrátí (ρ, u, p) pro jednu buňku nebo pro celé pole stavů."""
-
-    # Vytahnu jednotlivé konzeravativní složky z W.
-    rho, momentum, energy = np.moveaxis(W, -1, 0)
-
-    u = momentum / rho
-    p = (GAMMA - 1) * (energy - 0.5 * momentum * u)
-
-    # Sanity checks
-    if np.any(rho <= 0) or not np.all(np.isfinite(W)):
-        raise ValueError("Stav musí být konečný a hustota kladná.")
-    if np.any(p <= 0) or not np.all(np.isfinite(p)):
-        raise ValueError("Tlak vypočtený z energie musí být konečný a kladný.")
-    if np.any(np.isnan(u)) or not np.all(np.isfinite(u)):
-        raise ValueError("Rychlost vypočtená z hybnosti musí být konečná.")
-    
-    return rho, u, p
-
-
-def physical_flux(W):
-    """Fyzikální tok f(W): tok hmotnosti, hybnosti a celkové energie."""
-
-    _, u, p = to_primitive(W)
-    momentum, energy = W[..., 1], W[..., 2]
-
-    return np.stack((momentum, momentum * u + p, u * (energy + p)), axis=-1)
-
-
 def hllc3_flux(W_L, W_R):
-    """Numerický tok H podle str. 2–3. Přijímá pár stavů nebo pole párů."""
+    """Numerický tok HLLC3. Přijímá pár stavů nebo pole párů."""
 
     W_L, W_R = np.asarray(W_L), np.asarray(W_R)
     rho_L, u_L, p_L = to_primitive(W_L)
@@ -123,27 +58,6 @@ def hllc3_flux(W_L, W_R):
     return H
 
 
-def extrapolate_on_boundary(W):
-    """Extrapolace: v pomocných buňkách zopakujeme nejbližší fyzický stav."""
-
-    W[0] = W[1]
-    W[-1] = W[-2]
-
-
-def   initialize_net_and_W(case, n_cells):
-    """Rovnoměrná síť a počáteční stav W."""
-    
-    h = case.length / n_cells
-    x = (np.arange(n_cells) + 0.5) * h
-
-    # Vytvořím pole W - konzervativní stavy v každé buňce, v pomocných extrapolace.
-    W = np.empty((n_cells + 2, 3))
-    W[1:-1] = np.where((x < case.x0)[:, None],
-                       to_conservative(*case.left), to_conservative(*case.right))
-
-    return x, h, W
-
-
 def solve_first_order(case, n_cells=200):
     """Vrátí středy fyzických buněk a konzervativní stavy v čase case.final_time."""
 
@@ -152,11 +66,7 @@ def solve_first_order(case, n_cells=200):
 
     while time < case.final_time:
         extrapolate_on_boundary(W)
-        rho, u, p = to_primitive(W[1:-1])
-
-        lambda_max = np.max(np.abs(u) + np.sqrt(GAMMA * p / rho))
-        # min, abychom nepřekročili konečný čas.
-        tau = min(C_CFL * h / lambda_max, case.final_time - time)
+        tau = time_step(W, h, case.final_time - time)
 
         # HLLC3. H[i] patří stěně mezi W[i] a W[i+1].
         H = hllc3_flux(W[:-1], W[1:])
@@ -169,60 +79,3 @@ def solve_first_order(case, n_cells=200):
     to_primitive(W[1:-1])  # sanity check i po posledním kroku.
     
     return x, W[1:-1]
-
-
-def exact_riemann(case, x, t_final):
-    """Vyhodnotí přesné řešení Clawpacku v bodech x. Výstup má složky (ρ, u, p) - primitivní stavy."""
-
-    x = np.asarray(x, dtype=float)
-    if t_final < 0:
-        raise ValueError("Čas musí být nezáporný.")
-
-    # Pokud je čas nulový, vrátím počáteční podmínky.
-    if t_final == 0:
-        return np.where((x < case.x0)[..., None], case.left, case.right)
-
-    # Knihovna přijímá konzervativní stavy a vrací funkci podobnostní souřadnice ξ.
-    left = to_conservative(*case.left)
-    right = to_conservative(*case.right)
-    _, speeds, evaluate, _ = exact_riemann_solution(left, right, gamma=GAMMA)   # Vrátí rychlosti a funkci pro vyhodnocení v bodě ξ = x/t.
-    xi = (x - case.x0) / t_final
-
-    # V bodě kontaktní nespojitosti bereme pravou limitu, stejně jako při t = 0.
-    contact = speeds[1]
-    xi = np.where(xi == contact, np.nextafter(contact, np.inf), xi)
-
-    # Vyhodnotím přesné řešení v každém bodě xi. Funkce evaluate vrací konzervativní stavy.
-    W = np.stack(evaluate(xi), axis=-1)
-
-    return np.stack(to_primitive(W), axis=-1)
-
-
-def plot_comparison(case_number, case, x, W, output_dir):
-    """Uloží tři profily v čase T: body jsou středy buněk, čára je přesné řešení."""
-
-    # spočítám přesné řešení v jemnější síti, abych měl hladkou čáru.
-    fine_x = np.linspace(0, case.length, max(2001, 4 * len(x)))
-    exact = exact_riemann(case, fine_x, case.final_time)
-
-    # vykreslení: tři podgrafy (rho, u, p), sdílená osa x, popisky, legenda, mřížka.
-    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(8, 8), layout="constrained")
-    fig.suptitle(f"Příklad {case_number}   ·   t = {case.final_time:g}   ·   N = {len(x)}")
-    labels = ("Hustota ρ", "Rychlost u", "Tlak p")
-    for i, values in enumerate(to_primitive(W)):
-        ax = axes[i]
-        ax.plot(fine_x, exact[:, i], color="black", linewidth=1.4, label="Přesné řešení")
-        ax.plot(x, values, ".", color="tab:blue", markersize=3.5, label="HLLC3")
-        ax.set_ylabel(labels[i])
-        ax.grid(alpha=0.22)
-    axes[0].legend()
-    axes[-1].set(xlabel="Poloha x", xlim=(0, case.length))
-
-    # Uložení obrázku do "vysledky".
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    path = output_dir / f"priklad_{case_number}.png"
-    fig.savefig(path, dpi=150)
-    plt.close(fig)
-
-    return path

@@ -14,6 +14,7 @@ def hllc3_flux(W_L, W_R):
     """Numerický tok HLLC3. Přijímá pár stavů nebo pole párů."""
 
     W_L, W_R = np.asarray(W_L), np.asarray(W_R)
+    
     rho_L, u_L, p_L = to_primitive(W_L)
     rho_R, u_R, p_R = to_primitive(W_R)
     a_L = np.sqrt(GAMMA * p_L / rho_L)
@@ -35,16 +36,16 @@ def hllc3_flux(W_L, W_R):
     D_star = np.stack((np.zeros_like(S_star), np.ones_like(S_star), S_star), axis=-1)
     f_L, f_R = physical_flux(W_L), physical_flux(W_R)
 
-    # Případ: S_L >= 0 nebo S_R <= 0. Vektorově vyberu správný tok podle znaménka.
+    # Případ: S_L >= 0 nebo S_R <= 0. Vyberu správný tok podle znaménka.
     H = np.where((S_L >= 0)[..., None], f_L, f_R)
 
-    # Případ: S_L < 0 < S_R. Vektorově vyberu správný tok podle znaménka S_star.
+    # Případ: S_L < 0 < S_R. Vyberu správný tok podle znaménka S_star.
     middle = (S_L < 0) & (S_R > 0)
     for mask, S_K, W_K, f_K in (
         (middle & (S_star >= 0), S_L, W_L, f_L),    # Případ: S_L < 0 <= S_star
         (middle & (S_star < 0), S_R, W_R, f_R),     # Případ: S_star < 0 <= S_R
     ):
-        # Vymaskováním ošetřím oba případy v jednom cyklu.
+        # Vymaskováním ošetřím oba prostřední případy v jednom cyklu.
         S_K_masked = S_K[mask, None]
         S_star_masked = S_star[mask, None]
         W_K_masked = W_K[mask]
